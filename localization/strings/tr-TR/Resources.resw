@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <root>
   <!--
     Microsoft ResX Schema
@@ -433,6 +433,13 @@ Linux için Windows Alt Sistemini yönetmeyi sağlayan bağımsız değişkenler
             --from-file &lt;Path&gt;
                 Yerel dosyadan bir dağıtım yükler.
 
+            --fs-type
+              Dağıtım kökü için kullanılacak dosya sistemi türünü belirtir.
+              Varsayılan değer ext4'tür.
+
+            --fs-mount-options
+              Dosya sistemi için ek bağlama seçeneklerini belirtir.
+
             --legacy
                 Eski dağıtım bildirimini kullanır.
 
@@ -472,6 +479,9 @@ Linux için Windows Alt Sistemini yönetmeyi sağlayan bağımsız değişkenler
 
             --resize &lt;MemoryString&gt;
                 Dağıtımın diskini belirtilen boyuta yeniden boyutlandırır.
+
+            --set-fs-mount-options &lt;Options&gt;
+              Dağıtım kökü için dosya sistemi bağlama seçeneklerini ayarlar.
 
     --mount &lt;Disk&gt;
         Tüm WSL 2 dağıtımlarında fiziksel veya sanal diski ekler ve bağlar.
@@ -548,6 +558,13 @@ Linux için Windows Alt Sistemi'nde dağıtımı yönetmek için bağımsız de�
                 Sağlanan dosyanın tar dosyası değil, .vhd veya .vhdx dosyası olduğunu belirtir.
                 Bu işlem, belirtilen yükleme konumunda VHD dosyasının bir kopyasını oluşturur.
 
+            --fs-type
+              Dağıtım kökü için kullanılacak dosya sistemi türünü belirtir.
+              Varsayılan değer ext4'tür.
+
+            --fs-mount-options
+              Dosya sistemi için ek bağlama seçeneklerini belirtir.
+
     --import-in-place &lt;Distro&gt; &lt;FileName&gt;
         Belirtilen VHD dosyasını yeni bir dağıtım olarak içeri aktarır.
         Bu sanal sabit diskin ext4 dosya sistemi türüyle biçimlendirilmesi gerekir.
@@ -588,10 +605,12 @@ Linux için Windows Alt Sistemi'nde dağıtımı yönetmek için bağımsız de�
 "}{Locked="--debug-shell
 "}{Locked="--install "}{Locked="--list "}{Locked="--online'"}{Locked="--enable-wsl1
 "}{Locked="--fixed-vhd
-"}{Locked="--from-file "}{Locked="--legacy
+"}{Locked="--from-file "}{Locked="--fs-type
+"}{Locked="--fs-mount-options
+"}{Locked="--legacy
 "}{Locked="--location "}{Locked="--name "}{Locked="--no-distribution
 "}{Locked="--no-launch,"}{Locked="--version "}{Locked="--vhd-size "}{Locked="--web-download
-"}{Locked="--manage "}{Locked="--move "}{Locked="--set-sparse,"}{Locked="--set-default-user "}{Locked="--resize "}{Locked="--mount "}{Locked="--vhd
+"}{Locked="--manage "}{Locked="--move "}{Locked="--set-sparse,"}{Locked="--set-default-user "}{Locked="--resize "}{Locked="--set-fs-mount-options "}{Locked="--mount "}{Locked="--vhd
 "}{Locked="--bare
 "}{Locked="--name "}{Locked="--type "}{Locked="--options "}{Locked="--partition "}{Locked="--set-default-version "}{Locked="--shutdown
 "}{Locked="--force
