@@ -263,130 +263,12 @@ wsl::windows::common::relay::InterruptableWrite(
 
 void wsl::windows::common::relay::BidirectionalRelay(_In_ HANDLE LeftHandle, _In_ HANDLE RightHandle, _In_ size_t BufferSize, _In_ RelayFlags Flags)
 {
-    std::vector<gsl::byte> leftBuffer(BufferSize);
-    const auto leftReadSpan = gsl::make_span(leftBuffer);
-    OVERLAPPED leftOverlapped = {0};
-    const wil::unique_event leftOverlappedEvent(wil::EventOptions::None);
-    leftOverlapped.hEvent = leftOverlappedEvent.get();
-    LARGE_INTEGER leftOffset{};
-
-    std::vector<gsl::byte> rightBuffer(BufferSize);
-    const auto rightReadSpan = gsl::make_span(rightBuffer);
-    OVERLAPPED rightOverlapped = {0};
-    const wil::unique_event rightOverlappedEvent(wil::EventOptions::None);
-    rightOverlapped.hEvent = rightOverlappedEvent.get();
-    LARGE_INTEGER rightOffset{};
-
-    bool leftReadPending = false;
-    bool rightReadPending = false;
-    auto cancelReads = wil::scope_exit_log(WI_DIAGNOSTICS_INFO, [&] {
-        DWORD bytes;
-        if (leftReadPending)
-        {
-            CancelIoEx(LeftHandle, &leftOverlapped);
-            GetOverlappedResult(LeftHandle, &leftOverlapped, &bytes, TRUE);
-        }
-
-        if (rightReadPending)
-        {
-            CancelIoEx(RightHandle, &rightOverlapped);
-            GetOverlappedResult(RightHandle, &rightOverlapped, &bytes, TRUE);
-        }
-    });
-
-    DWORD bytesWritten;
-    const HANDLE waitObjects[] = {leftOverlapped.hEvent, rightOverlapped.hEvent};
-    for (;;)
-    {
-        if ((LeftHandle == nullptr) || (RightHandle == nullptr))
-        {
-            break;
-        }
-
-        DWORD leftBytesRead = 0;
-        if (!leftReadPending && LeftHandle)
-        {
-            if (!ReadFile(LeftHandle, leftReadSpan.data(), gsl::narrow_cast<DWORD>(leftReadSpan.size()), &leftBytesRead, &leftOverlapped))
-            {
-                THROW_LAST_ERROR_IF(GetLastError() != ERROR_IO_PENDING);
-            }
-
-            leftReadPending = true;
-        }
-
-        DWORD rightBytesRead = 0;
-        if (!rightReadPending && RightHandle)
-        {
-            if (!ReadFile(RightHandle, rightReadSpan.data(), gsl::narrow_cast<DWORD>(rightReadSpan.size()), &rightBytesRead, &rightOverlapped))
-            {
-                THROW_LAST_ERROR_IF(GetLastError() != ERROR_IO_PENDING);
-            }
-
-            rightReadPending = true;
-        }
-
-        const DWORD waitResult = WaitForMultipleObjects(RTL_NUMBER_OF(waitObjects), waitObjects, FALSE, INFINITE);
-        if (waitResult == WAIT_OBJECT_0)
-        {
-            LOG_LAST_ERROR_IF_MSG(
-                !GetOverlappedResult(LeftHandle, &leftOverlapped, &leftBytesRead, FALSE), "WSAGetLastError %d", WSAGetLastError());
-
-            leftReadPending = false;
-            if (leftBytesRead == 0)
-            {
-                LeftHandle = nullptr;
-                if (WI_IsFlagSet(Flags, RelayFlags::RightIsSocket))
-                {
-                    LOG_LAST_ERROR_IF(shutdown(reinterpret_cast<SOCKET>(RightHandle), SD_SEND) == SOCKET_ERROR);
-                }
-            }
-            else if (RightHandle != nullptr)
-            {
-                auto writeSpan = leftReadSpan.first(leftBytesRead);
-                bytesWritten = InterruptableWrite(RightHandle, writeSpan, {}, &leftOverlapped);
-                if (bytesWritten == 0)
-                {
-                    break;
-                }
-
-                leftOffset.QuadPart += leftBytesRead;
-                leftOverlapped.Offset = leftOffset.LowPart;
-                leftOverlapped.OffsetHigh = leftOffset.HighPart;
-            }
-        }
-        else if (waitResult == (WAIT_OBJECT_0 + 1))
-        {
-            LOG_LAST_ERROR_IF_MSG(
-                !GetOverlappedResult(RightHandle, &rightOverlapped, &rightBytesRead, FALSE), "WSAGetLastError %d", WSAGetLastError());
-
-            rightReadPending = false;
-            if (rightBytesRead == 0)
-            {
-                RightHandle = nullptr;
-                if (WI_IsFlagSet(Flags, RelayFlags::LeftIsSocket))
-                {
-                    LOG_LAST_ERROR_IF(shutdown(reinterpret_cast<SOCKET>(LeftHandle), SD_SEND) == SOCKET_ERROR);
-                }
-            }
-            else if (LeftHandle != nullptr)
-            {
-                auto writeSpan = rightReadSpan.first(rightBytesRead);
-                bytesWritten = InterruptableWrite(LeftHandle, writeSpan, {}, &rightOverlapped);
-                if (bytesWritten == 0)
-                {
-                    break;
-                }
-
-                rightOffset.QuadPart += rightBytesRead;
-                rightOverlapped.Offset = rightOffset.LowPart;
-                rightOverlapped.OffsetHigh = rightOffset.HighPart;
-            }
-        }
-        else
-        {
-            THROW_HR_MSG(E_FAIL, "WaitForMultipleObjects %d", waitResult);
-        }
-    }
+    MultiHandleWait wait;
+    wait.AddHandle(std::make_unique<RelayHandle<>>(
+        HandleWrapper(LeftHandle), HandleWrapper(RightHandle), WI_IsFlagSet(Flags, RelayFlags::RightIsSocket), BufferSize));
+    wait.AddHandle(std::make_unique<RelayHandle<>>(
+        HandleWrapper(RightHandle), HandleWrapper(LeftHandle), WI_IsFlagSet(Flags, RelayFlags::LeftIsSocket), BufferSize));
+    wait.Run(std::nullopt);
 }
 
 #define TTY_ALT_NUMPAD_VK_MENU (0x12)
@@ -963,16 +845,33 @@ CATCH_LOG()
 
 void MultiHandleWait::AddHandle(std::unique_ptr<OverlappedIOHandle>&& handle, Flags flags)
 {
+    EnsureIocp();
+    handle->Register(m_iocp.get(), handle.get());
     m_handles.emplace_back(flags, std::move(handle));
 }
 
 void MultiHandleWait::Cancel()
 {
-    m_cancel = true;
+    // Wake up GetQueuedCompletionStatus. The key=0 completion will set m_cancel in Run().
+    if (m_iocp)
+    {
+        PostQueuedCompletionStatus(m_iocp.get(), 0, 0, nullptr);
+    }
 }
+
+void MultiHandleWait::EnsureIocp()
+{
+    if (!m_iocp)
+    {
+        m_iocp.reset(CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1));
+        THROW_LAST_ERROR_IF(!m_iocp);
+    }
+}
+
 bool MultiHandleWait::Run(std::optional<std::chrono::milliseconds> Timeout)
 {
     m_cancel = false; // Run may be called multiple times.
+    EnsureIocp();
 
     std::optional<std::chrono::steady_clock::time_point> deadline;
 
@@ -1042,13 +941,7 @@ bool MultiHandleWait::Run(std::optional<std::chrono::milliseconds> Timeout)
             break;
         }
 
-        // Wait for the next operation to complete.
-        std::vector<HANDLE> waitHandles;
-        for (const auto& e : m_handles)
-        {
-            waitHandles.emplace_back(e.second->GetHandle());
-        }
-
+        // Wait for the next operation to complete via IOCP.
         DWORD waitTimeout = INFINITE;
         if (deadline.has_value())
         {
@@ -1058,34 +951,55 @@ bool MultiHandleWait::Run(std::optional<std::chrono::milliseconds> Timeout)
             waitTimeout = static_cast<DWORD>(std::max(0LL, miliseconds));
         }
 
-        auto result = WaitForMultipleObjects(static_cast<DWORD>(waitHandles.size()), waitHandles.data(), false, waitTimeout);
-        if (result == WAIT_TIMEOUT)
-        {
-            THROW_WIN32(ERROR_TIMEOUT);
-        }
-        else if (result >= WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + m_handles.size())
-        {
-            auto index = result - WAIT_OBJECT_0;
+        DWORD bytesTransferred{};
+        ULONG_PTR completionKey{};
+        OVERLAPPED* completedOverlapped{};
+        BOOL success = GetQueuedCompletionStatus(m_iocp.get(), &bytesTransferred, &completionKey, &completedOverlapped, waitTimeout);
 
-            try
-            {
-                m_handles[index].second->Collect();
-            }
-            catch (...)
-            {
-                if (WI_IsFlagSet(m_handles[index].first, Flags::IgnoreErrors))
-                {
-                    m_handles.erase(m_handles.begin() + index);
-                }
-                else
-                {
-                    throw;
-                }
-            }
-        }
-        else
+        if (!success && completedOverlapped == nullptr)
         {
-            THROW_LAST_ERROR_MSG("Timeout: %lu, Count: %llu", waitTimeout, waitHandles.size());
+            // Timeout or error with no completion packet.
+            auto error = GetLastError();
+            if (error == WAIT_TIMEOUT)
+            {
+                THROW_WIN32(ERROR_TIMEOUT);
+            }
+            THROW_WIN32(error);
+        }
+
+        if (completionKey == 0)
+        {
+            // Cancel signal posted by Cancel() or an external PostQueuedCompletionStatus.
+            m_cancel = true;
+            continue;
+        }
+
+        // Find the top-level handle in m_handles that matches the completion target.
+        auto* completionTarget = reinterpret_cast<OverlappedIOHandle*>(completionKey);
+
+        auto it = std::ranges::find_if(
+            m_handles, [completionTarget](const auto& entry) { return entry.second.get() == completionTarget; });
+
+        if (it == m_handles.end())
+        {
+            // Handle was already removed (e.g., by CancelOnCompleted). Discard the completion.
+            continue;
+        }
+
+        try
+        {
+            it->second->Collect();
+        }
+        catch (...)
+        {
+            if (WI_IsFlagSet(it->first, Flags::IgnoreErrors))
+            {
+                m_handles.erase(it);
+            }
+            else
+            {
+                throw;
+            }
         }
     }
 
@@ -1102,13 +1016,39 @@ EventHandle::EventHandle(HandleWrapper&& Handle, std::function<void()>&& OnSigna
 {
 }
 
+EventHandle::~EventHandle()
+{
+}
+
+void EventHandle::Register(HANDLE iocp, OverlappedIOHandle* completionTarget)
+{
+    CompletionTarget = completionTarget;
+    Iocp = iocp;
+}
+
 void EventHandle::Schedule()
 {
+    // If registered with an IOCP, use RegisterWaitForSingleObject to bridge the event.
+    if (Iocp != nullptr && !WaitHandle)
+    {
+        THROW_IF_WIN32_BOOL_FALSE(
+            RegisterWaitForSingleObject(&WaitHandle, Handle.Get(), &EventHandle::WaitCallback, this, INFINITE, WT_EXECUTEONLYONCE));
+    }
+
     State = IOHandleStatus::Pending;
+}
+
+VOID CALLBACK EventHandle::WaitCallback(PVOID context, BOOLEAN /*timedOut*/)
+{
+    auto* self = static_cast<EventHandle*>(context);
+    PostQueuedCompletionStatus(self->Iocp, 0, reinterpret_cast<ULONG_PTR>(self->CompletionTarget), nullptr);
 }
 
 void EventHandle::Collect()
 {
+    // Clean up the wait registration so it can be re-registered if needed.
+    WaitHandle.reset();
+
     State = IOHandleStatus::Completed;
     OnSignalled();
 }
@@ -1118,19 +1058,40 @@ HANDLE EventHandle::GetHandle() const
     return Handle.Get();
 }
 
-ReadHandle::ReadHandle(HandleWrapper&& MovedHandle, std::function<void(const gsl::span<char>& Buffer)>&& OnRead) :
-    Handle(std::move(MovedHandle)), OnRead(OnRead), Offset(InitializeFileOffset(Handle.Get()))
+ReadHandle::ReadHandle(HandleWrapper&& MovedHandle, std::function<void(const gsl::span<char>& Buffer)>&& OnRead, size_t BufferSize) :
+    Handle(std::move(MovedHandle)), OnRead(OnRead), Buffer(BufferSize), Offset(InitializeFileOffset(Handle.Get()))
 {
     Overlapped.hEvent = Event.get();
 }
 
 ReadHandle::~ReadHandle()
 {
+    WaitBridge.reset();
+
     if (State == IOHandleStatus::Pending)
     {
-        DWORD bytesRead{};
-        if (CancelIoEx(Handle.Get(), &Overlapped))
+        if (RegisteredWithIocp)
         {
+            // The handle is IOCP-registered, so cancel completions are posted to the IOCP.
+            // Drain completions until we find ours (matching OVERLAPPED pointer), since
+            // stale completions from event-bridge callbacks may be queued ahead of it.
+            if (CancelIoEx(Handle.Get(), &Overlapped))
+            {
+                DWORD bytesTransferred{};
+                ULONG_PTR completionKey{};
+                OVERLAPPED* completed{};
+                while (GetQueuedCompletionStatus(Iocp, &bytesTransferred, &completionKey, &completed, INFINITE))
+                {
+                    if (completed == &Overlapped)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        else if (CancelIoEx(Handle.Get(), &Overlapped))
+        {
+            DWORD bytesRead{};
             if (!GetOverlappedResult(Handle.Get(), &Overlapped, &bytesRead, true))
             {
                 auto error = GetLastError();
@@ -1141,6 +1102,40 @@ ReadHandle::~ReadHandle()
         {
             // ERROR_NOT_FOUND is returned if there was no IO to cancel.
             LOG_LAST_ERROR_IF(GetLastError() != ERROR_NOT_FOUND);
+        }
+    }
+}
+
+void ReadHandle::Register(HANDLE iocp, OverlappedIOHandle* completionTarget)
+{
+    CompletionTarget = completionTarget;
+    Iocp = iocp;
+    if (!RegisteredWithIocp)
+    {
+        // Try to associate the handle with the IOCP. Not all handle types support this
+        // (e.g., some socket types, console handles). Fall back to event-based mode on failure.
+        //
+        // N.B. FILE_SKIP_COMPLETION_PORT_ON_SUCCESS is required before associating with the IOCP.
+        // Without it, synchronous completions would both be processed inline by Schedule() AND
+        // queue an IOCP packet, causing double-processing. If it's not supported for this handle
+        // type, fall back to event-based mode entirely.
+        if (SetFileCompletionNotificationModes(Handle.Get(), FILE_SKIP_COMPLETION_PORT_ON_SUCCESS))
+        {
+            auto result = CreateIoCompletionPort(Handle.Get(), iocp, reinterpret_cast<ULONG_PTR>(completionTarget), 0);
+            if (result != nullptr)
+            {
+                // Clear the event from OVERLAPPED — completions now go to the IOCP.
+                Overlapped.hEvent = nullptr;
+                RegisteredWithIocp = true;
+            }
+        }
+
+        if (!RegisteredWithIocp)
+        {
+            // The handle may already be IOCP-associated by another OverlappedIOHandle sharing
+            // the same OS handle. Set the low bit of hEvent to suppress kernel IOCP notifications
+            // for this OVERLAPPED — the event bridge handles it instead.
+            Overlapped.hEvent = reinterpret_cast<HANDLE>(reinterpret_cast<ULONG_PTR>(Event.get()) | 1);
         }
     }
 }
@@ -1187,12 +1182,29 @@ void ReadHandle::Schedule()
 
         // The read is pending, update to 'Pending'
         State = IOHandleStatus::Pending;
+
+        // If not registered with IOCP, bridge the event to the IOCP so
+        // GetQueuedCompletionStatus will wake up when this I/O completes.
+        if (!RegisteredWithIocp && Iocp != nullptr && !WaitBridge)
+        {
+            THROW_IF_WIN32_BOOL_FALSE(RegisterWaitForSingleObject(
+                &WaitBridge, Event.get(), &ReadHandle::WaitBridgeCallback, this, INFINITE, WT_EXECUTEONLYONCE));
+        }
     }
+}
+
+VOID CALLBACK ReadHandle::WaitBridgeCallback(PVOID context, BOOLEAN /*timedOut*/)
+{
+    auto* self = static_cast<ReadHandle*>(context);
+    PostQueuedCompletionStatus(self->Iocp, 0, reinterpret_cast<ULONG_PTR>(self->CompletionTarget), nullptr);
 }
 
 void ReadHandle::Collect()
 {
     WI_ASSERT(State == IOHandleStatus::Pending);
+
+    // Tear down the event-to-IOCP bridge if it was set up.
+    WaitBridge.reset();
 
     // Transition back to standby
     State = IOHandleStatus::Standby;
@@ -1233,16 +1245,63 @@ SingleAcceptHandle::SingleAcceptHandle(HandleWrapper&& ListenSocket, HandleWrapp
 
 SingleAcceptHandle::~SingleAcceptHandle()
 {
+    WaitBridge.reset();
+
     if (State == IOHandleStatus::Pending)
     {
-        LOG_IF_WIN32_BOOL_FALSE(CancelIoEx(ListenSocket.Get(), &Overlapped));
-
-        DWORD bytesProcessed{};
-        DWORD flagsReturned{};
-        if (!WSAGetOverlappedResult((SOCKET)ListenSocket.Get(), &Overlapped, &bytesProcessed, TRUE, &flagsReturned))
+        if (RegisteredWithIocp)
         {
-            auto error = GetLastError();
-            LOG_LAST_ERROR_IF(error != ERROR_CONNECTION_ABORTED && error != ERROR_OPERATION_ABORTED);
+            // The handle is IOCP-registered, so cancel completions are posted to the IOCP.
+            // Drain completions until we find ours (matching OVERLAPPED pointer), since
+            // stale completions from event-bridge callbacks may be queued ahead of it.
+            if (CancelIoEx(ListenSocket.Get(), &Overlapped))
+            {
+                DWORD bytesTransferred{};
+                ULONG_PTR completionKey{};
+                OVERLAPPED* completed{};
+                while (GetQueuedCompletionStatus(Iocp, &bytesTransferred, &completionKey, &completed, INFINITE))
+                {
+                    if (completed == &Overlapped)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        else
+        {
+            LOG_IF_WIN32_BOOL_FALSE(CancelIoEx(ListenSocket.Get(), &Overlapped));
+
+            DWORD bytesProcessed{};
+            DWORD flagsReturned{};
+            if (!WSAGetOverlappedResult((SOCKET)ListenSocket.Get(), &Overlapped, &bytesProcessed, TRUE, &flagsReturned))
+            {
+                auto error = GetLastError();
+                LOG_LAST_ERROR_IF(error != ERROR_CONNECTION_ABORTED && error != ERROR_OPERATION_ABORTED);
+            }
+        }
+    }
+}
+
+void SingleAcceptHandle::Register(HANDLE iocp, OverlappedIOHandle* completionTarget)
+{
+    CompletionTarget = completionTarget;
+    Iocp = iocp;
+    if (!RegisteredWithIocp)
+    {
+        if (SetFileCompletionNotificationModes(ListenSocket.Get(), FILE_SKIP_COMPLETION_PORT_ON_SUCCESS))
+        {
+            auto result = CreateIoCompletionPort(ListenSocket.Get(), iocp, reinterpret_cast<ULONG_PTR>(completionTarget), 0);
+            if (result != nullptr)
+            {
+                Overlapped.hEvent = nullptr;
+                RegisteredWithIocp = true;
+            }
+        }
+
+        if (!RegisteredWithIocp)
+        {
+            Overlapped.hEvent = reinterpret_cast<HANDLE>(reinterpret_cast<ULONG_PTR>(Event.get()) | 1);
         }
     }
 }
@@ -1265,12 +1324,26 @@ void SingleAcceptHandle::Schedule()
         THROW_HR_IF_MSG(HRESULT_FROM_WIN32(error), error != ERROR_IO_PENDING, "Handle: 0x%p", (void*)ListenSocket.Get());
 
         State = IOHandleStatus::Pending;
+
+        if (!RegisteredWithIocp && Iocp != nullptr && !WaitBridge)
+        {
+            THROW_IF_WIN32_BOOL_FALSE(RegisterWaitForSingleObject(
+                &WaitBridge, Event.get(), &SingleAcceptHandle::WaitBridgeCallback, this, INFINITE, WT_EXECUTEONLYONCE));
+        }
     }
+}
+
+VOID CALLBACK SingleAcceptHandle::WaitBridgeCallback(PVOID context, BOOLEAN /*timedOut*/)
+{
+    auto* self = static_cast<SingleAcceptHandle*>(context);
+    PostQueuedCompletionStatus(self->Iocp, 0, reinterpret_cast<ULONG_PTR>(self->CompletionTarget), nullptr);
 }
 
 void SingleAcceptHandle::Collect()
 {
     WI_ASSERT(State == IOHandleStatus::Pending);
+
+    WaitBridge.reset();
 
     DWORD bytesReceived{};
     DWORD flagsReturned{};
@@ -1339,8 +1412,8 @@ void LineBasedReadHandle::OnRead(const gsl::span<char>& Buffer)
     PendingBuffer.insert(PendingBuffer.end(), begin, end);
 }
 
-HTTPChunkBasedReadHandle::HTTPChunkBasedReadHandle(HandleWrapper&& MovedHandle, std::function<void(const gsl::span<char>& Line)>&& OnChunk) :
-    ReadHandle(std::move(MovedHandle), [this](const gsl::span<char>& Buffer) { OnRead(Buffer); }), OnChunk(std::move(OnChunk))
+HTTPChunkBasedReadHandle::HTTPChunkBasedReadHandle(HandleWrapper&& MovedHandle, std::function<void(const gsl::span<char>& Line)>&& OnChunk, size_t BufferSize) :
+    ReadHandle(std::move(MovedHandle), [this](const gsl::span<char>& Buffer) { OnRead(Buffer); }, BufferSize), OnChunk(std::move(OnChunk))
 {
 }
 
@@ -1450,11 +1523,32 @@ WriteHandle::WriteHandle(HandleWrapper&& MovedHandle, const std::vector<char>& B
 
 WriteHandle::~WriteHandle()
 {
+    WaitBridge.reset();
+
     if (State == IOHandleStatus::Pending)
     {
-        DWORD bytesRead{};
-        if (CancelIoEx(Handle.Get(), &Overlapped))
+        if (RegisteredWithIocp)
         {
+            // The handle is IOCP-registered, so cancel completions are posted to the IOCP.
+            // Drain completions until we find ours (matching OVERLAPPED pointer), since
+            // stale completions from event-bridge callbacks may be queued ahead of it.
+            if (CancelIoEx(Handle.Get(), &Overlapped))
+            {
+                DWORD bytesTransferred{};
+                ULONG_PTR completionKey{};
+                OVERLAPPED* completed{};
+                while (GetQueuedCompletionStatus(Iocp, &bytesTransferred, &completionKey, &completed, INFINITE))
+                {
+                    if (completed == &Overlapped)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        else if (CancelIoEx(Handle.Get(), &Overlapped))
+        {
+            DWORD bytesRead{};
             if (!GetOverlappedResult(Handle.Get(), &Overlapped, &bytesRead, true))
             {
                 auto error = GetLastError();
@@ -1465,6 +1559,29 @@ WriteHandle::~WriteHandle()
         {
             // ERROR_NOT_FOUND is returned if there was no IO to cancel.
             LOG_LAST_ERROR_IF(GetLastError() != ERROR_NOT_FOUND);
+        }
+    }
+}
+
+void WriteHandle::Register(HANDLE iocp, OverlappedIOHandle* completionTarget)
+{
+    CompletionTarget = completionTarget;
+    Iocp = iocp;
+    if (!RegisteredWithIocp)
+    {
+        if (SetFileCompletionNotificationModes(Handle.Get(), FILE_SKIP_COMPLETION_PORT_ON_SUCCESS))
+        {
+            auto result = CreateIoCompletionPort(Handle.Get(), iocp, reinterpret_cast<ULONG_PTR>(completionTarget), 0);
+            if (result != nullptr)
+            {
+                Overlapped.hEvent = nullptr;
+                RegisteredWithIocp = true;
+            }
+        }
+
+        if (!RegisteredWithIocp)
+        {
+            Overlapped.hEvent = reinterpret_cast<HANDLE>(reinterpret_cast<ULONG_PTR>(Event.get()) | 1);
         }
     }
 }
@@ -1497,12 +1614,26 @@ void WriteHandle::Schedule()
 
         // The write is pending, update to 'Pending'
         State = IOHandleStatus::Pending;
+
+        if (!RegisteredWithIocp && Iocp != nullptr && !WaitBridge)
+        {
+            THROW_IF_WIN32_BOOL_FALSE(RegisterWaitForSingleObject(
+                &WaitBridge, Event.get(), &WriteHandle::WaitBridgeCallback, this, INFINITE, WT_EXECUTEONLYONCE));
+        }
     }
+}
+
+VOID CALLBACK WriteHandle::WaitBridgeCallback(PVOID context, BOOLEAN /*timedOut*/)
+{
+    auto* self = static_cast<WriteHandle*>(context);
+    PostQueuedCompletionStatus(self->Iocp, 0, reinterpret_cast<ULONG_PTR>(self->CompletionTarget), nullptr);
 }
 
 void WriteHandle::Collect()
 {
     WI_ASSERT(State == IOHandleStatus::Pending);
+
+    WaitBridge.reset();
 
     // Transition back to standby
     State = IOHandleStatus::Standby;
@@ -1548,6 +1679,14 @@ DockerIORelayHandle::DockerIORelayHandle(HandleWrapper&& ReadHandle, HandleWrapp
         Read = std::make_unique<relay::ReadHandle>(
             std::move(ReadHandle), [this](const gsl::span<char>& Buffer) { this->OnRead(Buffer); });
     }
+}
+
+void DockerIORelayHandle::Register(HANDLE iocp, OverlappedIOHandle* completionTarget)
+{
+    CompletionTarget = completionTarget;
+    Read->Register(iocp, completionTarget);
+    WriteStdout.Register(iocp, completionTarget);
+    WriteStderr.Register(iocp, completionTarget);
 }
 
 void DockerIORelayHandle::Schedule()
