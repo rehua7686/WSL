@@ -9,6 +9,7 @@ using wsl::windows::common::io::DockerIORelayHandle;
 using wsl::windows::common::io::EventHandle;
 using wsl::windows::common::io::HandleWrapper;
 using wsl::windows::common::io::HTTPChunkBasedReadHandle;
+using wsl::windows::common::io::IOCPHandle;
 using wsl::windows::common::io::IOHandleStatus;
 using wsl::windows::common::io::LineBasedReadHandle;
 using wsl::windows::common::io::MultiHandleWait;
@@ -61,7 +62,72 @@ void CancelPendingIo(auto Handle, OVERLAPPED& Overlapped)
     }
 }
 
+// NTSTATUS codes - winnt.h only exposes a small subset, the rest are in ntstatus.h
+// which conflicts with windows.h. Defined locally to avoid the conflict.
+constexpr NTSTATUS c_statusObjectTypeMismatch = static_cast<NTSTATUS>(0xC0000024L);
+
+void DetachFromIocp(HANDLE Handle)
+{
+    FILE_COMPLETION_INFORMATION info{};
+    IO_STATUS_BLOCK iosb{};
+    auto result = NtSetInformationFile(Handle, &iosb, &info, sizeof(info), FileReplaceCompletionInformation);
+
+    if (result != STATUS_SUCCESS && result != STATUS_INVALID_PARAMETER)
+    {
+        THROW_NTSTATUS_MSG(result, "Failed to detach handle from IOCP: Handle=0x%p", Handle);
+    }
+}
+
 } // namespace
+
+void IOCPHandle::Bind(HANDLE Handle, HANDLE Iocp, ULONG_PTR Key)
+{
+    WI_ASSERT(m_handle == nullptr);
+
+    // Detach the handle from any previous IOCP first. The previous IOCP may have
+    // been closed (a prior MultiHandleWait that owned it has gone out of scope) or
+    // may still be live (e.g. a sibling boost::asio::stream::assign just bound it).
+    // Either way the kernel only ever permits one IOCP+key association per handle,
+    // so the new association will fail with ERROR_INVALID_PARAMETER unless any
+    // existing one is cleared first.
+    DetachFromIocp(Handle);
+
+    if (CreateIoCompletionPort(Handle, Iocp, Key, 0) == nullptr)
+    {
+        const auto error = GetLastError();
+        if (error == ERROR_INVALID_PARAMETER)
+        {
+            // Handle doesn't support overlapped I/O (anonymous pipe, console handle, ...).
+            // The caller is expected to complete its I/O synchronously inside Schedule().
+            // Leave m_handle == nullptr so the destructor is a no-op.
+            return;
+        }
+
+        THROW_WIN32(error);
+    }
+
+    m_handle = Handle;
+
+    // Best-effort: not every device type supports FileCompletionNotificationModes. If
+    // unsupported, the worst case is a redundant packet for a synchronous success which
+    // is filtered out in MultiHandleWait::Run.
+    if (!SetFileCompletionNotificationModes(Handle, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS))
+    {
+        LOG_LAST_ERROR_IF(GetLastError() != ERROR_INVALID_FUNCTION);
+    }
+}
+
+IOCPHandle::~IOCPHandle()
+{
+    if (m_handle != nullptr)
+    {
+        // MultiHandleWait owns one IOCPHandle per kernel handle, so there is no other
+        // IOCPHandle to step on. Detach so any external consumer (boost::asio, or a
+        // later MultiHandleWait reusing the same socket) can rebind to its own IOCP
+        // without hitting ERROR_INVALID_PARAMETER.
+        DetachFromIocp(m_handle);
+    }
+}
 
 // HandleWrapper
 
@@ -181,9 +247,47 @@ EventHandle::EventHandle(HandleWrapper&& Handle, std::function<void()>&& OnSigna
 {
 }
 
+EventHandle::~EventHandle()
+{
+    // Detach from the IOCP before the wrapped event (and the packet handle) close.
+    // Pass RemoveSignaledPacket=TRUE so that if the kernel has already queued a
+    // completion packet to the IOCP that hasn't been dequeued yet, it's removed -
+    // otherwise the IOCP could deliver a stray packet keyed on a destroyed leaf's
+    // address. Ignore the status: STATUS_SUCCESS (was waiting), STATUS_CANCELLED
+    // (queued packet removed), and STATUS_TOO_LATE (packet already delivered) are
+    // all expected.
+    if (m_waitCompletionPacket)
+    {
+        (void)NtCancelWaitCompletionPacket(m_waitCompletionPacket.get(), TRUE);
+    }
+}
+
 void EventHandle::Schedule()
 {
     State = IOHandleStatus::Pending;
+
+    // If we have been bound to a completion port, arm the wait completion packet so
+    // the kernel posts a packet to the IOCP when the event signals. Otherwise the
+    // wait simply transitions to Pending state and a synchronous
+    // WaitForMultipleObjects-style consumer is expected (this branch only matters
+    // for direct usage outside of MultiHandleWait::Run).
+    if (m_waitCompletionPacket)
+    {
+        // The completion packet the kernel delivers will look identical to the
+        // previous PostQueuedCompletionStatus call from the thread-pool callback:
+        // BytesTransferred=0, CompletionKey=m_completionKey, lpOverlapped=nullptr.
+        // MultiHandleWait::Run dispatches by key when lpOverlapped is nullptr.
+        BOOLEAN alreadySignaled = FALSE;
+        THROW_IF_NTSTATUS_FAILED(NtAssociateWaitCompletionPacket(
+            m_waitCompletionPacket.get(),
+            m_iocp,
+            Handle.Get(),
+            reinterpret_cast<PVOID>(m_completionKey),
+            nullptr,
+            STATUS_SUCCESS,
+            0,
+            &alreadySignaled));
+    }
 }
 
 void EventHandle::Collect()
@@ -192,9 +296,20 @@ void EventHandle::Collect()
     OnSignalled();
 }
 
-HANDLE EventHandle::GetHandle() const
+std::vector<std::pair<HANDLE, OVERLAPPED*>> EventHandle::Bind(HANDLE Iocp, ULONG_PTR Key)
 {
-    return Handle.Get();
+    // Events cannot be associated with an IOCP directly. Create a wait completion
+    // packet now and have Schedule() associate it later, so the kernel posts a
+    // packet to the IOCP when the event signals without burning a thread pool
+    // thread. Return no kernel handles for MultiHandleWait to bind.
+    m_iocp = Iocp;
+    m_completionKey = Key;
+
+    HANDLE packet{};
+    THROW_IF_NTSTATUS_FAILED(NtCreateWaitCompletionPacket(&packet, GENERIC_ALL, nullptr));
+    m_waitCompletionPacket.reset(packet);
+
+    return {};
 }
 
 // ReadHandle
@@ -289,9 +404,11 @@ void ReadHandle::Collect()
     }
 }
 
-HANDLE ReadHandle::GetHandle() const
+std::vector<std::pair<HANDLE, OVERLAPPED*>> ReadHandle::Bind(HANDLE Iocp, ULONG_PTR Key)
 {
-    return Event.get();
+    UNREFERENCED_PARAMETER(Iocp);
+    UNREFERENCED_PARAMETER(Key);
+    return {{Handle.Get(), &Overlapped}};
 }
 
 // SingleAcceptHandle
@@ -352,9 +469,11 @@ void SingleAcceptHandle::Collect()
     OnAccepted();
 }
 
-HANDLE SingleAcceptHandle::GetHandle() const
+std::vector<std::pair<HANDLE, OVERLAPPED*>> SingleAcceptHandle::Bind(HANDLE Iocp, ULONG_PTR Key)
 {
-    return Event.get();
+    UNREFERENCED_PARAMETER(Iocp);
+    UNREFERENCED_PARAMETER(Key);
+    return {{ListenSocket.Get(), &Overlapped}};
 }
 
 // LineBasedReadHandle
@@ -649,9 +768,11 @@ void ReadSocketMessageHandle::Collect()
     ProcessRecvResult(bytesRead);
 }
 
-HANDLE ReadSocketMessageHandle::GetHandle() const
+std::vector<std::pair<HANDLE, OVERLAPPED*>> ReadSocketMessageHandle::Bind(HANDLE Iocp, ULONG_PTR Key)
 {
-    return Event.get();
+    UNREFERENCED_PARAMETER(Iocp);
+    UNREFERENCED_PARAMETER(Key);
+    return {{Socket.Get(), &Overlapped}};
 }
 
 // WriteHandle
@@ -740,9 +861,11 @@ void WriteHandle::Push(const gsl::span<char>& Content)
     State = IOHandleStatus::Standby;
 }
 
-HANDLE WriteHandle::GetHandle() const
+std::vector<std::pair<HANDLE, OVERLAPPED*>> WriteHandle::Bind(HANDLE Iocp, ULONG_PTR Key)
 {
-    return Event.get();
+    UNREFERENCED_PARAMETER(Iocp);
+    UNREFERENCED_PARAMETER(Key);
+    return {{Handle.Get(), &Overlapped}};
 }
 
 // DockerIORelayHandle
@@ -861,16 +984,17 @@ void DockerIORelayHandle::Collect()
     }
 }
 
-HANDLE DockerIORelayHandle::GetHandle() const
+std::vector<std::pair<HANDLE, OVERLAPPED*>> DockerIORelayHandle::Bind(HANDLE Iocp, ULONG_PTR Key)
 {
-    if (ActiveHandle != nullptr && ActiveHandle->GetState() == IOHandleStatus::Pending)
-    {
-        return ActiveHandle->GetHandle();
-    }
-    else
-    {
-        return Read->GetHandle();
-    }
+    // Concatenate every sub-handle's pairs so the parent MultiHandleWait associates
+    // each underlying kernel handle with its IOCP exactly once and routes any of the
+    // sub-completions back to this DockerIORelayHandle by OVERLAPPED pointer.
+    auto handles = Read->Bind(Iocp, Key);
+    auto stdoutHandles = WriteStdout.Bind(Iocp, Key);
+    auto stderrHandles = WriteStderr.Bind(Iocp, Key);
+    handles.insert(handles.end(), stdoutHandles.begin(), stdoutHandles.end());
+    handles.insert(handles.end(), stderrHandles.begin(), stderrHandles.end());
+    return handles;
 }
 
 void DockerIORelayHandle::ProcessNextHeader()
@@ -916,7 +1040,78 @@ void DockerIORelayHandle::OnRead(const gsl::span<char>& Buffer)
 
 void MultiHandleWait::AddHandle(std::unique_ptr<OverlappedIOHandle>&& handle, Flags flags)
 {
-    m_handles.emplace_back(flags, std::move(handle));
+    HandleEntry entry{flags, std::move(handle), {}, {}};
+
+    // Each leaf reports the kernel handles it operates on along with the OVERLAPPED it
+    // will use; we associate every unique kernel handle with our IOCP exactly once
+    // (sharing across leaves is fine since dispatch routes by OVERLAPPED pointer in
+    // Run()) and remember the OVL list on the entry so completions can be matched back
+    // to the entry quickly. The completion key is the leaf's address - guaranteed
+    // unique while the entry exists; only EventHandle uses it (to post via
+    // PostQueuedCompletionStatus).
+    const auto bindings = entry.Handle->Bind(m_iocp.get(), reinterpret_cast<ULONG_PTR>(entry.Handle.get()));
+    entry.Overlappeds.reserve(bindings.size());
+
+    // Each unique kernel handle this entry contributes is reference-counted in
+    // m_iocpBindings so the binding is detached before the kernel handle can be
+    // recycled by the OS (which reuses handle values of closed handles); without this
+    // a stale entry would cause a fresh handle with the same numeric value to be
+    // skipped by the try_emplace below and never receive completions.
+    std::vector<HANDLE> contributedHandles;
+    for (const auto& [kernelHandle, overlapped] : bindings)
+    {
+        entry.Overlappeds.push_back(overlapped);
+
+        if (std::find(entry.BoundHandles.begin(), entry.BoundHandles.end(), kernelHandle) != entry.BoundHandles.end())
+        {
+            continue; // This entry already counted this kernel handle.
+        }
+
+        auto [it, inserted] = m_iocpBindings.try_emplace(kernelHandle);
+        if (inserted)
+        {
+            try
+            {
+                it->second.first.Bind(kernelHandle, m_iocp.get(), 0);
+            }
+            catch (...)
+            {
+                m_iocpBindings.erase(it);
+
+                // Roll back the partial bindings this entry contributed so far.
+                for (HANDLE rollback : contributedHandles)
+                {
+                    auto rollbackIt = m_iocpBindings.find(rollback);
+                    if (rollbackIt != m_iocpBindings.end() && --rollbackIt->second.second == 0)
+                    {
+                        m_iocpBindings.erase(rollbackIt);
+                    }
+                }
+
+                throw;
+            }
+        }
+
+        it->second.second += 1;
+        entry.BoundHandles.push_back(kernelHandle);
+        contributedHandles.push_back(kernelHandle);
+    }
+
+    m_handles.push_back(std::move(entry));
+}
+
+void MultiHandleWait::ReleaseBindings(HandleEntry& entry)
+{
+    for (HANDLE h : entry.BoundHandles)
+    {
+        auto it = m_iocpBindings.find(h);
+        if (it != m_iocpBindings.end() && --it->second.second == 0)
+        {
+            m_iocpBindings.erase(it);
+        }
+    }
+
+    entry.BoundHandles.clear();
 }
 
 void MultiHandleWait::Cancel()
@@ -940,19 +1135,23 @@ bool MultiHandleWait::Run(std::optional<std::chrono::milliseconds> Timeout)
     while (!m_handles.empty() && !m_cancel)
     {
         // Schedule IO on each handle until all are either pending, or completed.
-        for (size_t i = 0; i < m_handles.size() && !m_cancel; i++)
+        for (auto it = m_handles.begin(); it != m_handles.end() && !m_cancel; ++it)
         {
-            while (m_handles[i].second->GetState() == IOHandleStatus::Standby && !m_cancel)
+            while (it->Handle && it->Handle->GetState() == IOHandleStatus::Standby && !m_cancel)
             {
                 try
                 {
-                    m_handles[i].second->Schedule();
+                    it->Handle->Schedule();
                 }
                 catch (...)
                 {
-                    if (WI_IsFlagSet(m_handles[i].first, Flags::IgnoreErrors))
+                    if (WI_IsFlagSet(it->Options, Flags::IgnoreErrors))
                     {
-                        m_handles[i].second.reset(); // Reset the handle so it can be deleted.
+                        // Detach the kernel handles from the IOCP (via ReleaseBindings)
+                        // BEFORE destroying the leaf - the leaf's destructor closes its
+                        // handles and detaching after close is undefined behavior.
+                        ReleaseBindings(*it);
+                        it->Handle.reset(); // Reset the handle so it can be deleted.
                         break;
                     }
                     else
@@ -967,23 +1166,25 @@ bool MultiHandleWait::Run(std::optional<std::chrono::milliseconds> Timeout)
         bool hasHandleToWaitFor = false;
         for (auto it = m_handles.begin(); it != m_handles.end();)
         {
-            if (!it->second)
+            if (!it->Handle)
             {
+                ReleaseBindings(*it);
                 it = m_handles.erase(it);
             }
-            else if (it->second->GetState() == IOHandleStatus::Completed)
+            else if (it->Handle->GetState() == IOHandleStatus::Completed)
             {
-                if (WI_IsFlagSet(it->first, Flags::CancelOnCompleted))
+                if (WI_IsFlagSet(it->Options, Flags::CancelOnCompleted))
                 {
                     m_cancel = true; // Cancel the IO if a handle with CancelOnCompleted is in the completed state.
                 }
 
+                ReleaseBindings(*it);
                 it = m_handles.erase(it);
             }
             else
             {
                 // If only NeedNotComplete handles are left, we want to exit Run.
-                if (WI_IsFlagClear(it->first, Flags::NeedNotComplete))
+                if (WI_IsFlagClear(it->Options, Flags::NeedNotComplete))
                 {
                     hasHandleToWaitFor = true;
                 }
@@ -997,49 +1198,98 @@ bool MultiHandleWait::Run(std::optional<std::chrono::milliseconds> Timeout)
         }
 
         // Wait for the next operation to complete.
-        std::vector<HANDLE> waitHandles;
-        for (const auto& e : m_handles)
-        {
-            waitHandles.emplace_back(e.second->GetHandle());
-        }
-
         DWORD waitTimeout = INFINITE;
         if (deadline.has_value())
         {
-            auto miliseconds =
+            const auto miliseconds =
                 std::chrono::duration_cast<std::chrono::milliseconds>(deadline.value() - std::chrono::steady_clock::now()).count();
 
             waitTimeout = static_cast<DWORD>(std::max(0LL, miliseconds));
         }
 
-        auto result = WaitForMultipleObjects(static_cast<DWORD>(waitHandles.size()), waitHandles.data(), false, waitTimeout);
-        if (result == WAIT_TIMEOUT)
+        DWORD bytes = 0;
+        ULONG_PTR key = 0;
+        OVERLAPPED* ovl = nullptr;
+        if (!GetQueuedCompletionStatus(m_iocp.get(), &bytes, &key, &ovl, waitTimeout))
         {
-            THROW_WIN32(ERROR_TIMEOUT);
-        }
-        else if (result >= WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + m_handles.size())
-        {
-            auto index = result - WAIT_OBJECT_0;
+            // GetQueuedCompletionStatus returns FALSE for two distinct conditions:
+            //
+            // - ovl == nullptr: no packet was dequeued. This is either a wait timeout
+            //   (treated as success: just exit the loop) or a real failure of the IOCP
+            //   itself (rethrow).
+            //
+            // - ovl != nullptr: a completion packet for a failed I/O operation was
+            //   dequeued. key/bytes/ovl are all valid and the failure should be
+            //   dispatched to the owning leaf, whose Collect() reads the actual status
+            //   via GetOverlappedResult and decides how to react (e.g. ReadHandle
+            //   treats ERROR_BROKEN_PIPE/ERROR_HANDLE_EOF as a clean EOF).
+            const auto error = GetLastError();
+            if (ovl == nullptr)
+            {
+                if (error == WAIT_TIMEOUT)
+                {
+                    break;
+                }
 
-            try
-            {
-                m_handles[index].second->Collect();
-            }
-            catch (...)
-            {
-                if (WI_IsFlagSet(m_handles[index].first, Flags::IgnoreErrors))
-                {
-                    m_handles.erase(m_handles.begin() + index);
-                }
-                else
-                {
-                    throw;
-                }
+                THROW_WIN32(error);
             }
         }
-        else
+
+        // Find the entry that owns this completion. When the OS provides an OVERLAPPED
+        // pointer (any real I/O completion), route by OVL because a single kernel handle
+        // can only be associated with one IOCP+key pair: when two leaves share the same
+        // kernel handle (e.g. RelayHandle::Write and DockerHttpResponseHandle wrapping
+        // the same docker socket), the kernel-level key is identical for every
+        // completion on that handle. Each leaf's I/O carries its own OVERLAPPED, so the
+        // pointer is always unambiguous. Fall back to key-based dispatch when OVL is
+        // nullptr (EventHandle's wait completion packet posts with no OVL, using the
+        // leaf address as key).
+        const auto it = std::find_if(m_handles.begin(), m_handles.end(), [key, ovl](const HandleEntry& entry) {
+            if (!entry.Handle)
+            {
+                return false;
+            }
+
+            if (ovl != nullptr)
+            {
+                return std::find(entry.Overlappeds.begin(), entry.Overlappeds.end(), ovl) != entry.Overlappeds.end();
+            }
+
+            return reinterpret_cast<ULONG_PTR>(entry.Handle.get()) == key;
+        });
+
+        if (it == m_handles.end() || it->Handle->GetState() != IOHandleStatus::Pending)
         {
-            THROW_LAST_ERROR_MSG("Timeout: %lu, Count: %llu", waitTimeout, waitHandles.size());
+            LOG_HR_MSG(
+                E_UNEXPECTED,
+                "Receive IO completion for stale handle. Key: 0x%p, Overlapped: 0x%p, Handle State: %d",
+                (void*)key,
+                (void*)ovl,
+                it != m_handles.end() && it->Handle ? static_cast<int>(it->Handle->GetState()) : -1);
+            continue;
+        }
+
+        try
+        {
+            it->Handle->Collect();
+        }
+        catch (...)
+        {
+            if (WI_IsFlagSet(it->Options, Flags::IgnoreErrors))
+            {
+                // Detach the kernel handles from the IOCP (via ReleaseBindings) BEFORE
+                // destroying the leaf - the leaf's destructor closes its handles and
+                // detaching after close is undefined behavior. Reset the handle (rather
+                // than erasing the entry) so we don't invalidate any iterator the
+                // schedule loop above might be holding. The cleanup pass at the top of
+                // the next outer iteration removes entries with !Handle.
+                ReleaseBindings(*it);
+                it->Handle.reset();
+            }
+            else
+            {
+                throw;
+            }
         }
     }
 

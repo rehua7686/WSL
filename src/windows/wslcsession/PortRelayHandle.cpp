@@ -90,9 +90,11 @@ void PortRelayAcceptHandle::Collect()
     State = io::IOHandleStatus::Standby;
 }
 
-HANDLE PortRelayAcceptHandle::GetHandle() const
+std::vector<std::pair<HANDLE, OVERLAPPED*>> PortRelayAcceptHandle::Bind(HANDLE Iocp, ULONG_PTR Key)
 {
-    return Event.get();
+    UNREFERENCED_PARAMETER(Iocp);
+    UNREFERENCED_PARAMETER(Key);
+    return {{reinterpret_cast<HANDLE>(ListenSocket.get()), &Overlapped}};
 }
 
 void PortRelayAcceptHandle::LaunchRelay(wil::unique_socket&& AcceptedSocket)

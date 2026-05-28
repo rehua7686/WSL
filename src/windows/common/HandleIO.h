@@ -58,6 +58,43 @@ private:
     gsl::span<gsl::byte> m_unowned;
 };
 
+// RAII helper for binding a file/socket to an I/O completion port. Bind detaches
+// any prior IOCP association on the handle before installing the new one, so the
+// same underlying file/socket can be re-bound to a different IOCP from a later
+// MultiHandleWait instance even after the previous instance's IOCP has been
+// closed. The destructor likewise detaches the binding so external consumers
+// (e.g. boost::asio::stream::assign which calls CreateIoCompletionPort with its
+// own IOCP) can take ownership of the kernel handle without hitting
+// ERROR_INVALID_PARAMETER.
+//
+// Detach uses the undocumented NtSetInformationFile +
+// FileReplaceCompletionInformation NTAPI (introduced in Windows 8.1).
+//
+// CreateIoCompletionPort returns ERROR_INVALID_PARAMETER for handles that don't
+// support overlapped I/O - anonymous pipes from CreatePipe, console handles from
+// GetStdHandle, and a few other device types. Bind silently treats those as a
+// no-op; such handles are expected to complete their I/O synchronously inside
+// Schedule() so no IOCP packet is required.
+//
+// IOCPHandle is owned exclusively by MultiHandleWait (via a per-MHW
+// std::map<HANDLE, IOCPHandle>) so each kernel handle has at most one binding
+// per wait. Two leaves wrapping the same kernel handle therefore share a single
+// IOCPHandle and the destructor unconditionally detaches when the wait ends.
+class IOCPHandle
+{
+public:
+    IOCPHandle() = default;
+    ~IOCPHandle();
+
+    NON_COPYABLE(IOCPHandle)
+    NON_MOVABLE(IOCPHandle)
+
+    void Bind(HANDLE Handle, HANDLE Iocp, ULONG_PTR Key);
+
+private:
+    HANDLE m_handle = nullptr;
+};
+
 class OverlappedIOHandle
 {
 public:
@@ -68,7 +105,23 @@ public:
     virtual ~OverlappedIOHandle() = default;
     virtual void Schedule() = 0;
     virtual void Collect() = 0;
-    virtual HANDLE GetHandle() const = 0;
+
+    // Hand the wait's IOCP and the leaf's per-entry completion key to this leaf and
+    // return every (kernel handle, OVERLAPPED*) pair that should be associated with
+    // the IOCP. MultiHandleWait calls Bind exactly once per leaf, when the leaf is
+    // added via AddHandle.
+    //
+    // Most leaves ignore Iocp/Key and simply return their own (handle, &overlapped)
+    // pair. EventHandle wraps an event - which cannot be associated with an IOCP -
+    // and instead uses Iocp/Key to set up a wait completion packet
+    // (NtAssociateWaitCompletionPacket) so the kernel posts a completion packet
+    // directly to the IOCP when the event signals, without needing a thread pool
+    // thread; it returns no pairs.
+    //
+    // Composite handles forward Bind to every sub-handle and concatenate the
+    // returned pairs.
+    virtual std::vector<std::pair<HANDLE, OVERLAPPED*>> Bind(HANDLE Iocp, ULONG_PTR Key) = 0;
+
     IOHandleStatus GetState() const;
 
 protected:
@@ -82,13 +135,17 @@ public:
     NON_MOVABLE(EventHandle)
 
     EventHandle(HandleWrapper&& Handle, std::function<void()>&& OnSignalled = []() {});
+    ~EventHandle();
     void Schedule() override;
     void Collect() override;
-    HANDLE GetHandle() const override;
+    std::vector<std::pair<HANDLE, OVERLAPPED*>> Bind(HANDLE Iocp, ULONG_PTR Key) override;
 
 private:
     HandleWrapper Handle;
     std::function<void()> OnSignalled;
+    HANDLE m_iocp{};
+    ULONG_PTR m_completionKey{};
+    wil::unique_handle m_waitCompletionPacket;
 };
 
 class ReadHandle : public OverlappedIOHandle
@@ -102,7 +159,7 @@ public:
 
     void Schedule() override;
     void Collect() override;
-    HANDLE GetHandle() const override;
+    std::vector<std::pair<HANDLE, OVERLAPPED*>> Bind(HANDLE Iocp, ULONG_PTR Key) override;
 
 private:
     HandleWrapper Handle;
@@ -124,7 +181,7 @@ public:
 
     void Schedule() override;
     void Collect() override;
-    HANDLE GetHandle() const override;
+    std::vector<std::pair<HANDLE, OVERLAPPED*>> Bind(HANDLE Iocp, ULONG_PTR Key) override;
 
 private:
     HandleWrapper ListenSocket;
@@ -181,7 +238,7 @@ public:
 
     void Schedule() override;
     void Collect() override;
-    HANDLE GetHandle() const override;
+    std::vector<std::pair<HANDLE, OVERLAPPED*>> Bind(HANDLE Iocp, ULONG_PTR Key) override;
 
 private:
     void ScheduleRecv();
@@ -208,7 +265,7 @@ public:
     ~WriteHandle();
     void Schedule() override;
     void Collect() override;
-    HANDLE GetHandle() const override;
+    std::vector<std::pair<HANDLE, OVERLAPPED*>> Bind(HANDLE Iocp, ULONG_PTR Key) override;
     void Push(const gsl::span<char>& Buffer);
 
 private:
@@ -286,17 +343,15 @@ public:
         }
     }
 
-    HANDLE GetHandle() const override
+    std::vector<std::pair<HANDLE, OVERLAPPED*>> Bind(HANDLE Iocp, ULONG_PTR Key) override
     {
-        if (Read.GetState() == IOHandleStatus::Pending)
-        {
-            return Read.GetHandle();
-        }
-        else
-        {
-            WI_ASSERT(Write.GetState() == IOHandleStatus::Pending);
-            return Write.GetHandle();
-        }
+        // Concatenate the children's (handle, overlapped) pairs so the parent
+        // MultiHandleWait associates both kernel handles with its IOCP and routes
+        // each completion to this entry by OVERLAPPED pointer.
+        auto handles = Read.Bind(Iocp, Key);
+        auto writeHandles = Write.Bind(Iocp, Key);
+        handles.insert(handles.end(), writeHandles.begin(), writeHandles.end());
+        return handles;
     }
 
 private:
@@ -325,7 +380,7 @@ public:
     DockerIORelayHandle(HandleWrapper&& Input, HandleWrapper&& Stdout, HandleWrapper&& Stderr, Format ReadFormat);
     void Schedule() override;
     void Collect() override;
-    HANDLE GetHandle() const override;
+    std::vector<std::pair<HANDLE, OVERLAPPED*>> Bind(HANDLE Iocp, ULONG_PTR Key) override;
 
 #pragma pack(push, 1)
     struct MultiplexedHeader
@@ -364,14 +419,46 @@ public:
         NeedNotComplete = 4,
     };
 
-    MultiHandleWait() = default;
+    MultiHandleWait()
+    {
+        m_iocp.reset(CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0));
+        THROW_LAST_ERROR_IF(!m_iocp);
+    }
 
     void AddHandle(std::unique_ptr<OverlappedIOHandle>&& handle, Flags flags = Flags::None);
     bool Run(std::optional<std::chrono::milliseconds> Timeout);
     void Cancel();
 
 private:
-    std::vector<std::pair<Flags, std::unique_ptr<OverlappedIOHandle>>> m_handles;
+    struct HandleEntry
+    {
+        Flags Options;
+        std::unique_ptr<OverlappedIOHandle> Handle;
+        std::vector<OVERLAPPED*> Overlappeds;
+        // Distinct kernel handles this entry contributed to m_iocpBindings. Used to
+        // decrement the ref count when the entry is removed so the IOCPHandle is
+        // detached before the kernel handle is closed - otherwise the binding would
+        // leak across iterations and a recycled handle value (the OS reuses values of
+        // closed handles for fresh ones) would silently skip CreateIoCompletionPort
+        // and never deliver completions.
+        std::vector<HANDLE> BoundHandles;
+    };
+
+    void ReleaseBindings(HandleEntry& entry);
+
+
+    wil::unique_handle m_iocp;
+    // std::list (rather than std::vector) so iterators held by the schedule loop
+    // survive erasures performed by the cleanup pass and processPacket.
+    std::list<HandleEntry> m_handles;
+    // One IOCPHandle per unique kernel handle this MultiHandleWait operates on,
+    // along with a reference count of how many entries contributed it. When the
+    // last entry referencing a handle is removed (or the wait itself goes away)
+    // the IOCPHandle is destroyed, which detaches the kernel handle from m_iocp
+    // before it can be closed - so external consumers (e.g. boost::asio, or a
+    // later MultiHandleWait reusing the same socket) can rebind freely, and
+    // recycled handle values cannot collide with stale bindings.
+    std::map<HANDLE, std::pair<IOCPHandle, size_t>> m_iocpBindings;
     bool m_cancel = false;
 };
 

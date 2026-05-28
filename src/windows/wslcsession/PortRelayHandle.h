@@ -32,7 +32,7 @@ public:
 
     void Schedule() override;
     void Collect() override;
-    HANDLE GetHandle() const override;
+    std::vector<std::pair<HANDLE, OVERLAPPED*>> Bind(HANDLE Iocp, ULONG_PTR Key) override;
 
 private:
     void LaunchRelay(wil::unique_socket&& AcceptedSocket);
