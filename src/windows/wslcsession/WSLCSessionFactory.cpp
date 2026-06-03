@@ -19,9 +19,8 @@ Abstract:
 #include "WSLCSessionFactory.h"
 #include "WSLCSession.h"
 #include "WSLCSessionReference.h"
-#include "wslutil.h"
+#include "ExecutionContext.h"
 
-namespace wslutil = wsl::windows::common::wslutil;
 namespace wslc = wsl::windows::service::wslc;
 
 void wslc::WSLCSessionFactory::SetDestructionCallback(std::function<void()>&& callback)
@@ -37,6 +36,9 @@ HRESULT wslc::WSLCSessionFactory::CreateSession(
     _Out_ IWSLCSessionReference** ServiceRef)
 try
 {
+    // Capture user-error messages and serialize them to IErrorInfo for the caller.
+    wsl::windows::common::COMServiceExecutionContext context;
+
     *Session = nullptr;
     *ServiceRef = nullptr;
 
@@ -48,7 +50,9 @@ try
     session->SetDestructionCallback(std::move(m_destructionCallback));
 
     // Initialize the session with the VM.
-    RETURN_IF_FAILED(session->Initialize(Settings, Vm, PluginNotifier));
+    // N.B. THROW_IF_FAILED is required (not RETURN_IF_FAILED) so WIL's error
+    // callback fires CollectError before ~COMServiceExecutionContext runs.
+    THROW_IF_FAILED(session->Initialize(Settings, Vm, PluginNotifier));
 
     // Create the service session ref. It extracts metadata and a weak reference from the session.
     auto serviceRef = Microsoft::WRL::Make<wslc::WSLCSessionReference>(session.Get());
@@ -66,6 +70,11 @@ try
     return S_OK;
 }
 CATCH_RETURN()
+
+HRESULT wslc::WSLCSessionFactory::InterfaceSupportsErrorInfo(_In_ REFIID riid)
+{
+    return riid == __uuidof(IWSLCSessionFactory) ? S_OK : S_FALSE;
+}
 
 HRESULT wslc::WSLCSessionFactory::GetProcessHandle(_Out_ HANDLE* ProcessHandle)
 try
